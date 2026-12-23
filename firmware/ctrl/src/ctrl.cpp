@@ -14,11 +14,11 @@ static const uint16_t TIME_FORWARD = 300;
 static const uint16_t TIME_BACKWARD = 1300;
 
 // 壁判定しきい値[cm]（仕様8）
-static const uint16_t WALL_THRESHOLD_CM = 15;
-static const uint16_t WALL_THRESHOLD_LEFT2 = 11;  // TOFだけ短め
+static const uint16_t WALL_THRESHOLD_CM = 25;
+static const uint16_t WALL_THRESHOLD_LEFT2 = 25;  // TOFだけ短め
 
 // 前壁停止距離[cm]（仕様13）
-static const uint16_t FRONT_STOP_DISTANCE_CM = 17;
+static const uint16_t FRONT_STOP_DISTANCE_CM = 18;
 
 // 迷路1マスのサイズ[cm]（仕様7）
 // → 前壁が無い区間でも「進みすぎ」ないようにするフォールバック用
@@ -126,23 +126,10 @@ static uint16_t clampTime(int32_t t) {
     return (uint16_t)t;
 }
 
-//======================================================
-// 4輪制御（生のサーボ出力）
-//======================================================
-// static void writeAll(uint16_t leftTime, uint16_t rightTime) {
-//     servo.WritePos(LEFT_ID, 0, leftTime, 0);
-//     servo.WritePos(RIGHT_ID, 0, rightTime, 0);
-//     // デバッグ用に出力
-//     Serial.print("L:");
-//     Serial.print(leftTime);
-//     Serial.print("  R:");
-//     Serial.println(rightTime);
-// }
-
 static void writeAll(uint16_t leftTime, uint16_t rightTime) {
     servo.WritePos(LEFT_ID, 0, leftTime, 0);
     servo.WritePos(RIGHT_ID, 0, rightTime, 0);
-}
+} 
 
 void stop() {
     writeAll(TIME_STOP, TIME_STOP);
@@ -170,56 +157,16 @@ void turnRight() {
 // 直進中の補正付き前進（仕様12：gyro補正 → 左右壁補正 → 前進）
 //======================================================
 static void forwardWithCorrection() {
-    // 1) gyro補正量：直進開始時の角度(straightYaw)からのズレを補正
-    float yawErr = angleError(straightYaw, yaw);
-    float correction = STRAIGHT_YAW_KP * yawErr;
-
-    // 2) 左右壁補正量
-    //    両側に壁があればセンタリング、片側だけならその壁との距離を一定に保つ
-    bool hasL = avgLeft() <= WALL_THRESHOLD_CM;
-    bool hasR = avgRight() <= WALL_THRESHOLD_CM;
-
-    if (hasL && hasR) {
-        int wallErr = (int)avgLeft() - (int)avgRight();
-        correction += STRAIGHT_WALL_KP * wallErr;
-    } else if (hasL) {
-        int wallErr = (int)avgLeft() - (int)(WALL_THRESHOLD_CM / 2);
-        correction += STRAIGHT_WALL_KP * wallErr;
-    } else if (hasR) {
-        int wallErr = (int)(WALL_THRESHOLD_CM / 2) - (int)avgRight();
-        correction += STRAIGHT_WALL_KP * wallErr;
-    }
-    // 両側とも壁なしの場合はgyro補正のみ
-
-    if (correction > STRAIGHT_CORRECTION_MAX)
-        correction = STRAIGHT_CORRECTION_MAX;
-    if (correction < -STRAIGHT_CORRECTION_MAX)
-        correction = -STRAIGHT_CORRECTION_MAX;
-
-    uint16_t leftOutputTime =
-        clampTime((int32_t)TIME_FORWARD + (int32_t)correction);
-    uint16_t rightOutputTime =
-        clampTime((int32_t)TIME_BACKWARD - (int32_t)correction);
-
-    if (DEBUG_MOTOR_OUTPUT) {
-        static uint32_t lastDebugMs = 0;
-        uint32_t nowMs = millis();
-
-        if (nowMs - lastDebugMs >= DEBUG_MOTOR_OUTPUT_INTERVAL_MS) {
-            lastDebugMs = nowMs;
-            Serial.printf(
-                "[MOTOR] left=%u right=%u correction=%.1f yawErr=%.1f L=%u "
-                "R=%u hasL=%d hasR=%d\n",
-                leftOutputTime, rightOutputTime, correction, yawErr, avgLeft(),
-                avgRight(), hasL, hasR);
-        }
-    }
-
-    writeAll(leftOutputTime, rightOutputTime);
+   
+    // writeAll(leftOutputTime, rightOutputTime);
+    forward();
 }
 
 //======================================================
 // 姿勢補正（仕様14）
+//======================================================
+//======================================================
+// 姿勢補正（左右両方に壁があるときのみ）
 //======================================================
 void posture() {
     // 姿勢補正の時間制限
@@ -230,9 +177,10 @@ void posture() {
     }
 
     bool hasL = avgLeft() <= WALL_THRESHOLD_CM;
+    bool hasR = avgRight() <= WALL_THRESHOLD_CM;  // ← 右壁の判定を追加
 
-    if (!hasL) {
-        // 左壁が無ければ距離差での補正はできないのでIDLEへ
+    // 左または右のどちらかに壁が無ければ補正しない
+    if (!hasL || !hasR) {                         // ← 条件を「!hasL || !hasR」に変更
         stop();
         state = IDLE;
         return;
@@ -271,7 +219,7 @@ void turnRight90() {
     targetYaw = yaw - 85.0f;
 
     // 0～360度に収める
-    if (targetYaw < 0.0f) {
+    if (targetYaw < 360.0f) {
         targetYaw += 360.0f;
     }
 
@@ -307,39 +255,25 @@ void ctrlLoop() {
     switch (state) {
         case IDLE:
             break;
-
+                
         case TURN_LEFT:
-
             turnLeft();
-
-            if (fabs(angleError(targetYaw, yaw)) <= YAW_TOLERANCE_DEG) {
-                stop();
-
-                // 旋回完了時の位置・角度を記録
-                startFrontDistance = avgFront();
-                straightYaw = yaw;
-
-                // 左壁なし判定を一時的に無効化
-                leftOpenStartMs = 0;
-                ignoreLeftOpenUntilTileEnd = true;
-
-                // そのまま1マス前進する
-                state = FORWARD_TILE;
-            }
-
-            break;
-
-        case TURN_RIGHT:
-
-            turnRight();
-
-            // 目標角度との差が2度以内なら停止
-            if (fabs(angleError(targetYaw, yaw)) <= YAW_TOLERANCE_DEG) {
+            // 左旋回（yawが増える想定）で、目標角度に到達または通り過ぎたら即停止
+            if (angleError(targetYaw, yaw) <= YAW_TOLERANCE_DEG) {
                 stop();
                 state = IDLE;
             }
-
             break;
+
+        case TURN_RIGHT:
+            turnRight();
+            // 右旋回（yawが減る想定）で、目標角度に到達または通り過ぎたら即停止
+            if (angleError(targetYaw, yaw) >= -YAW_TOLERANCE_DEG) {
+                stop();
+                state = IDLE;
+            }
+            break;
+
 
         case TURN_BACK:
             turnRight();  // 180°回転は右回りに統一
