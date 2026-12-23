@@ -1,5 +1,6 @@
 #include <Arduino.h>
 #include <Wire.h>
+#include <Adafruit_TCS34725.h>
 #include "ctrl.h"
 #include "gyro.h"
 #include "SCServo.h"
@@ -12,16 +13,19 @@
 #define LIDAR_SCL_PIN 14
 #define LIDAR_I2C_ADDR 0x08
 
-// ジャイロ(MPU6050)用（Wire1バス）
+// ジャイロ(MPU6050)、カラーセンサ用（Wire1バス）
 #define GYRO_SDA_PIN 16
 #define GYRO_SCL_PIN 17
 #define MPU_ADDR 0x68
+
+//カラーセンサ設定
+Adafruit_TCS34725 tcs(TCS34725_INTEGRATIONTIME_50MS, TCS34725_GAIN_4X);
+bool tcsReady = false;
 
 // UnitV2 UART設定
 #define UNITV2_RX_PIN 21
 #define UNITV2_TX_PIN 22
 HardwareSerial UnitV2(2);
-
 
 // LiDAR通信エラー管理
 uint8_t lidarErrorCount = 0;
@@ -51,8 +55,8 @@ struct LidarPacketRaw {
 LidarPacketRaw rcv_packet;
 
 // 壁があると判定する距離の閾値
-const uint16_t WALL_THRESHOLD = 16;
-const uint16_t WALL_THRESHOLD_LEFT2 = 11; //TOFだけ短め
+const uint16_t WALL_THRESHOLD = 20;
+const uint16_t WALL_THRESHOLD_LEFT = 20; // left1とleft2の平均用（必要に応じて調整）
 
 //======================================================
 // ジャイロ関連
@@ -62,10 +66,13 @@ static float gyroZOffset = 0.0f;
 static unsigned long lastMicros = 0;
 
 //======================================================
-// センサ接続フラグ
+// センサ接続フラグ・制御フラグ
 //======================================================
 bool gyroAvailable = false;
 bool lidarAvailable = false;
+
+// 【修正1】旋回直後に必ず1マス前進するためのフラグ
+bool needForwardAfterTurn = false;
 
 // UnitV2による停止処理用
 const int TARGET_REPEAT_COUNT = 5;  // 何回連続で同じ文字なら停止するか
@@ -171,23 +178,24 @@ void displaySensorData() {
     }
 }
 
+// 【修正2】「距離0（範囲外＝壁なし）」をエラー扱いしないように修正
+// 通信異常等で 0xFFFF が返った場合のみ無効とみなす
 bool isLidarPacketReady() {
     return lidarAvailable &&
-           rcv_packet.front1 != 0 &&
-           rcv_packet.front2 != 0 &&
-           rcv_packet.back1  != 0 &&
-           rcv_packet.back2  != 0 &&
-           rcv_packet.right1 != 0 &&
-           rcv_packet.right2 != 0 &&
-           rcv_packet.left1  != 0 &&
-           rcv_packet.left2  != 0;
+           rcv_packet.front1 != 0xFFFF &&
+           rcv_packet.front2 != 0xFFFF &&
+           rcv_packet.back1  != 0xFFFF &&
+           rcv_packet.back2  != 0xFFFF &&
+           rcv_packet.right1 != 0xFFFF &&
+           rcv_packet.right2 != 0xFFFF &&
+           rcv_packet.left1  != 0xFFFF &&
+           rcv_packet.left2  != 0xFFFF;
 }
 
 void setup() {
     Serial.begin(115200);
     delay(1000);
 
-    // 【修正】ctrlLoop() ではなく ctrlInit() を呼び出して Serial1 とサーボを初期化
     ctrlInit();
 
     // I2C開始（LiDAR用：SDA=12, SCL=14）
@@ -218,27 +226,20 @@ void loop() {
         gyroUpdate();
     }
 
-
-    // LiDARデータの読み込み
+    // 2. LiDARデータの読み込み
     {
         uint8_t bytesReceived =
             Wire.requestFrom(LIDAR_I2C_ADDR, sizeof(rcv_packet));
 
         if (bytesReceived == sizeof(rcv_packet)) {
-
             uint8_t* p = (uint8_t*)&rcv_packet;
-
             for (size_t i = 0; i < sizeof(rcv_packet); i++) {
                 p[i] = Wire.read();
             }
-
             lidarErrorCount = 0;
             lidarAvailable = true;
-
         } else {
-
             lidarErrorCount++;
-
             Serial.printf(
                 "[LiDAR ERROR] %d/%d\n",
                 lidarErrorCount,
@@ -252,79 +253,74 @@ void loop() {
         }
     }
 
-
-    // // 2. モーターが停止中or走行中判定
-    // bool is_suspended = (millis() < motor_stop_until);
-    // bool lidarReady = isLidarPacketReady();
-
-    // if (is_suspended) {
-    //     stopMotors();
-    // } else if (!lidarReady) {
-    //     stopMotors();
-    // } else {
-    //     // 3. 最優先：旋回や移動のモーター監視処理を回す
-    //     ctrlLoop();
-    // }
-
-
-    // モーター制御
+    // 3. モーター制御
     bool is_suspended = (millis() < motor_stop_until);
     bool lidarReady = isLidarPacketReady();
 
     if (is_suspended) {
         stopMotors();
-
     } else if (!lidarReady) {
-
         if (!lidarFaultStopSent) {
             Serial.println("[ERROR] LiDAR異常：モーター停止");
-
             stopMotors();
             state = IDLE;
-
             lidarFaultStopSent = true;
         }
-
     } else {
-
         if (lidarFaultStopSent) {
             Serial.println("[RECOVERY] LiDAR通信復旧");
             lidarFaultStopSent = false;
         }
-
         ctrlLoop();
     }
 
+    // 【修正4】シリアル出力を DISPLAY_INTERVAL (200ms) ごとに制限してループ速度を確保
+    if (millis() - lastDisplayMs >= DISPLAY_INTERVAL) {
+        lastDisplayMs = millis();
+        displaySensorData();
+    }
 
-
-    displaySensorData();
-
-    // 【アルゴリズム】左手法の実装
-    // 【修正】ctrl.cppのステートマシン関数（turnLeft90等）を呼ぶように変更
+    // 4. 【アルゴリズム】左手法の実装
     if (state == IDLE && !is_suspended && lidarReady) {
-        bool hasLeftWall =
-            (rcv_packet.left1 < WALL_THRESHOLD && rcv_packet.left2 < WALL_THRESHOLD_LEFT2);
-        bool hasFrontWall =
-            ((rcv_packet.front1 + rcv_packet.front2) / 2) < WALL_THRESHOLD;
-        bool hasRightWall =
-            ((rcv_packet.right1 + rcv_packet.right2) / 2) < WALL_THRESHOLD;
-
-        if (!hasLeftWall) {
-            Serial.println("[左手法] 左に壁がないので90度左旋回します。");
-            turnLeft90();
-        } else if (!hasFrontWall) {
-            Serial.println("[左手法] 前が進めるので1マス前進します。");
+        if (needForwardAfterTurn) {
+            // 【修正1】旋回した直後は必ず1マス前進する
+            needForwardAfterTurn = false;
+            Serial.println("[左手法] 旋回後の1マス前進を実行します。");
             forwardTile();
-        } else if (!hasRightWall) {
-            Serial.println("[左手法] 右しか空いていないので90度右旋回します。");
-            turnRight90();
         } else {
-            Serial.println("[左手法] 行き止まりなので180度反転します。");
-            turnBack180();
+            // 距離0（測定範囲外）が返ってくるセンサーの場合は「壁なし（大きい値）」として扱う
+            uint16_t f1 = (rcv_packet.front1 == 0) ? 999 : rcv_packet.front1;
+            uint16_t f2 = (rcv_packet.front2 == 0) ? 999 : rcv_packet.front2;
+            uint16_t r1 = (rcv_packet.right1 == 0) ? 999 : rcv_packet.right1;
+            uint16_t r2 = (rcv_packet.right2 == 0) ? 999 : rcv_packet.right2;
+            uint16_t l1 = (rcv_packet.left1  == 0) ? 999 : rcv_packet.left1;
+            uint16_t l2 = (rcv_packet.left2  == 0) ? 999 : rcv_packet.left2;
+
+            // 【修正3】左壁も前・右と同じく平均値で判定するように統一
+            bool hasLeftWall  = ((l1 + l2) / 2) < WALL_THRESHOLD_LEFT;
+            bool hasFrontWall = ((f1 + f2) / 2) < WALL_THRESHOLD;
+            bool hasRightWall = ((r1 + r2) / 2) < WALL_THRESHOLD;
+
+            if (!hasLeftWall) {
+                Serial.println("[左手法] 左に壁がないので90度左旋回します。");
+                turnLeft90();
+                needForwardAfterTurn = true;
+            } else if (!hasFrontWall) {
+                Serial.println("[左手法] 前が進めるので1マス前進します。");
+                forwardTile();
+            } else if (!hasRightWall) {
+                Serial.println("[左手法] 右しか空いていないので90度右旋回します。");
+                turnRight90();
+                needForwardAfterTurn = true;
+            } else {
+                Serial.println("[左手法] 行き止まりなので180度反転します。");
+                turnBack180();
+                needForwardAfterTurn = true;
+            }
         }
     }
 
-    // UnitV2の処理 (UART) - 非ブロッキング文字受信方式
+    // 5. UnitV2の処理 (UART) - 非ブロッキング文字受信方式
     static String unitv2_buffer = "";
 
     while (UnitV2.available()) {
@@ -369,5 +365,6 @@ void loop() {
         }
     }
 
-    delay(10);
+    // 【修正4】ジャイロの積分精度を高めるため待機時間を10msから1msへ短縮
+    delay(1);
 }
